@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="588" height="192" viewBox="0 0 588 192" role="img" aria-labelledby="title desc">
+  <title id="title">Streetbusters</title>
+  <desc id="desc">A public works placard with a hose blasting water across a wet street.</desc>
+  <defs>
+    <path id="s" d="M39 0H7L0 7v17l7 7h20v10H0v11h32l7-7V28l-7-7H12V11h27Z" />
+    <path id="t" d="M0 0h42v11H27v41H15V11H0Z" />
+    <path id="r" fill-rule="evenodd" d="M0 0h31l8 8v17l-7 7 9 20H28l-8-18h-8v18H0Zm12 11v12h15V11Z" />
+    <path id="e" d="M0 0h38v11H12v9h21v11H12v10h26v11H0Z" />
+    <path id="b" fill-rule="evenodd" d="M0 0h31l8 8v13l-6 5 7 6v12l-8 8H0Zm12 11v9h15v-9Zm0 20v10h16V31Z" />
+    <path id="u" d="M0 0h12v41h16V0h12v44l-8 8H8l-8-8Z" />
+  </defs>
+
+  <path fill="#193943" d="M18 2h552l16 16v156l-16 16H18L2 174V18Z" />
+  <path fill="none" stroke="#ebc465" stroke-width="2" d="M22 10h544l12 12v148l-12 12H22l-12-12V22Z" />
+  <g fill="#ebc465">
+    <circle cx="21" cy="21" r="3" /><circle cx="567" cy="21" r="3" />
+    <circle cx="21" cy="171" r="3" /><circle cx="567" cy="171" r="3" />
+  </g>
+
+  <path fill="#102b34" stroke="#71939a" stroke-width="2" d="M47 29h116l16 16v102l-16 16H47l-16-16V45Z" />
+  <path fill="none" stroke="#71939a" stroke-width="2" d="M45 145l53-42m14 0 50 42M56 130h95" />
+  <path fill="none" stroke="#ebc465" stroke-width="3" d="M105 109v6m0 7v10m0 8v10" />
+  <path fill="none" stroke="#ebc465" stroke-width="7" stroke-linecap="round" d="M49 117c0-15 17-11 20-23l4-16" />
+  <path fill="#ebc465" d="M67 70l25-13h12l8 16-8 9-27 10Z" />
+  <path fill="none" stroke="#193943" stroke-width="3" d="m94 60 10 18" />
+  <g fill="none" stroke="#83deeb" stroke-linecap="round">
+    <path stroke-width="6" d="M117 65q31-13 47 16" />
+    <path stroke-width="4" d="M118 74q23-4 30 16m-30-31q12-12 33-9m-19 64h24" />
+    <path stroke-width="3" d="m157 90 3 6m-15 1 2 4m15-46 5 3" />
+  </g>
+
+  <g fill="#f7edcf" transform="translate(205 32) scale(1.295 1.12)">
+    <use href="#s" /><use href="#t" x="44" /><use href="#r" x="91" />
+    <use href="#e" x="137" /><use href="#e" x="180" /><use href="#t" x="224" />
+  </g>
+  <g fill="#ebc465" transform="translate(205 101) scale(1.11 1.12)">
+    <use href="#b" /><use href="#u" x="45" /><use href="#s" x="90" />
+    <use href="#t" x="134" /><use href="#e" x="181" /><use href="#r" x="224" />
+    <use href="#s" x="271" />
+  </g>
+</svg>
