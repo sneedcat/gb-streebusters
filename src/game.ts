@@ -1,0 +1,783 @@
+import {
+  ARRIVAL,
+  FRAGRANCE_SITE,
+  FRAGRANCE_WAVES,
+  HYDROGEN_BANTER,
+  NEIGHBORS,
+  SERVICES,
+  UTILITY_GRANTS,
+  type Resident,
+} from './civic';
+import { BOSSES, BUILD, POLICY, UPGRADES } from './content';
+import { Fight } from './fight';
+import type {
+  BuildKind,
+  ContextAction,
+  Deployable,
+  GameEvent,
+  GameView,
+  Input,
+  Notice,
+  Objective,
+  Phase,
+  Player,
+  Point,
+  Signal,
+  UpgradeId,
+} from './model';
+import {
+  cellAt,
+  claimConstructionYard,
+  distance,
+  districtFor,
+  Flow,
+  frontage,
+  makeMap,
+  NO_CELL,
+} from './world';
+
+export const STEP = 1 / 60;
+const LAPS = 10;
+const REPAIR = 10;
+const PERMIT_REPAIR = 4;
+const EVACUATION = 3.1;
+const REZONING = 4.4;
+const NEIGHBOR_REWARD = 8;
+const ECONOMY_BONUS = 2;
+const PLAYER_RADIUS = 0.25;
+const GENERAL_THREAT = 'Protect the marked properties. Keep an open lane to a tap.';
+const TIMINGS = { normal: [20, 90, 10], short: [9, 11, 2] } as const;
+const UPGRADE_LIST = Object.keys(UPGRADES) as UpgradeId[];
+const EMPTY_LEVELS: Record<UpgradeId, number> = {
+  width: 0,
+  reach: 0,
+  force: 0,
+  tank: 0,
+  refill: 0,
+  recycle: 0,
+  sprinkler: 0,
+  barrier: 0,
+  helper: 0,
+  permit: 0,
+  economy: 0,
+};
+
+export class Game implements GameView {
+  map = makeMap('croatia');
+  player: Player = this.newPlayer();
+  phase: Phase = 'prep';
+  timer: number;
+  wave = 1;
+  pressure = 0;
+  points = 36;
+  deployables: Deployable[] = [];
+  events: GameEvent[] = [];
+  notice: Notice | null = null;
+  build: BuildKind | null = null;
+  choices: UpgradeId[] = [];
+  levels = { ...EMPTY_LEVELS };
+  pickup: Point | null = null;
+  residents: Resident[] = [];
+  stamp = 0;
+  evicted = false;
+  disabled = 0;
+  helped = 0;
+  liters = 0;
+  completed = 0;
+
+  navigation = new Flow();
+  private housingCheck = new Flow();
+  private placementKey = NO_CELL;
+  private placementValid = false;
+
+  private readonly durations: readonly [number, number, number];
+  private fight = new Fight(this);
+  private occupied = new Map<number, Deployable>();
+  private noticeTime = 0;
+  private fragranceSite = FRAGRANCE_SITE;
+  private clankerGrants = 0;
+  private lastClankerWave = 0;
+  private repairPermits = 0;
+  private hintTimes = new Map<string, number>();
+  private runningClock = 0;
+  private worldClock = 0;
+  private cleanSeconds = 0;
+
+  private desirability = 0;
+  private defenseScore = 0;
+  private cleanWork = 0;
+  private efficiencyCredit = 0;
+  private announcedWater = false;
+  private layoutChanged = true;
+  private rng: number;
+
+  constructor(
+    readonly short = false,
+    seed = 0x53425553,
+  ) {
+    this.rng = seed || 1;
+    this.durations = short ? TIMINGS.short : TIMINGS.normal;
+    this.timer = this.durations[0];
+    this.loadCivicSites();
+    this.say(
+      'Dispatch',
+      'Protect the marked properties. Buy a sprinkler or meet a neighbor before the shift.',
+      9,
+    );
+  }
+
+  get enemies() {
+    return this.fight.enemies;
+  }
+
+  get score() {
+    const waves = 260 * this.completed;
+    const clean = Math.floor(this.cleanSeconds * (this.short ? 5 : 1));
+    const defense = this.defenseScore;
+    const helped = this.helped * 80;
+    const efficiency = Math.max(0, Math.floor(this.efficiencyCredit - this.liters * 0.75));
+    return {
+      total: waves + clean + defense + helped + efficiency,
+      waves,
+      clean,
+      defense,
+      helped,
+      efficiency,
+    };
+  }
+
+  get forecast() {
+    const shift = this.phase === 'prep' ? this.wave : Math.min(this.wave + 1, LAPS);
+    const incoming = ARRIVAL[shift] ?? GENERAL_THREAT;
+    const policy = POLICY[shift];
+    const damaged = this.map.objectives.find((o) => o.hp > 0 && o.hp < o.capacity * 0.55);
+    let advice = '';
+    if (this.player.water < 30) advice = ' Your tank is low. Refill at the west blue tap.';
+    else if (damaged) advice = ` ${damaged.name} is exposed. Repair it during prep.`;
+    else if (shift > 1 && !this.deployables.length) advice = ' Use prep to place a defense.';
+    return `Wave ${shift}: ${incoming}${policy ? ` ${policy}` : ''}${advice}`;
+  }
+
+  get interaction(): ContextAction | null {
+    return this.findInteraction();
+  }
+
+  get placement() {
+    if (this.phase !== 'prep' || !this.build) return null;
+    const index = cellAt(this.player.aim.x, this.player.aim.z);
+    return index === NO_CELL
+      ? null
+      : { at: this.map.tiles[index], valid: this.canPlace(this.build, index) };
+  }
+
+  step(dt: number, input: Input) {
+    if (this.phase === 'upgrade' || this.phase === 'summary') return;
+    if (this.phase === 'eviction' || this.phase === 'defeat') {
+      const remaining = this.timer - dt;
+      this.timer = remaining <= 1e-8 ? 0 : remaining;
+      if (this.evicted) this.stamp = 1 - this.timer / REZONING;
+      if (this.timer === 0) this.phase = 'summary';
+      return;
+    }
+
+    this.clock(dt);
+    if (this.phase !== 'resolution') this.movePlayer(dt, input);
+    if (this.phase === 'combat') this.fight.step(dt, input);
+    if (this.player.hp <= 0 || !this.map.objectives.some((o) => o.hp > 0)) {
+      this.finish(false);
+      return;
+    }
+
+    this.timer = Math.max(0, this.timer - dt);
+    if (this.timer <= 1e-8) this.advance();
+  }
+
+  skip() {
+    if (this.phase === 'prep' || this.phase === 'resolution') this.advance();
+  }
+
+  select(kind: BuildKind) {
+    if (this.phase === 'prep') this.build = kind === this.build ? null : kind;
+  }
+
+  place(at: Point) {
+    if (this.phase !== 'prep' || !this.build) return false;
+    const index = cellAt(at.x, at.z);
+    if (!this.canPlace(this.build, index)) {
+      const message =
+        this.points < BUILD[this.build].cost
+          ? 'Not enough civic points.'
+          : 'Invalid site. Keep routes to the tap, terminal, neighbors and properties.';
+      this.say('Dispatch', message, 2.4);
+      return false;
+    }
+    const { x, z } = this.map.tiles[index];
+    const kind = this.build;
+    const capacity =
+      BUILD[kind].hp + (kind === 'barrier' || kind === 'planter' ? this.levels.barrier * 40 : 0);
+    const item = { x, z, kind, hp: capacity, capacity };
+    this.points -= BUILD[kind].cost;
+    this.deployables.push(item);
+    this.occupied.set(index, item);
+    this.layoutChanged = true;
+    this.placementKey = NO_CELL;
+    this.signal('build', item);
+    return true;
+  }
+
+  interact() {
+    const action = this.findInteraction();
+    if (!action) return false;
+    switch (action.kind) {
+      case 'helper':
+        this.grantUtility();
+        return true;
+      case 'pickup':
+        this.pickup = null;
+        this.placementKey = NO_CELL;
+        this.points += 9;
+        this.say(
+          'Clanker',
+          'Claude Code Fragrance: +9 CP. Top notes of cedar. Dry-down of permission prompts.',
+          6,
+        );
+        break;
+      case 'neighbor':
+        this.handleRequest(action.resident, action.service);
+        break;
+      case 'repair':
+        this.repair(action.target);
+        break;
+    }
+    return false;
+  }
+
+  buyUpgrade(id: UpgradeId) {
+    if (this.phase !== 'upgrade' || !this.choices.includes(id)) return false;
+    this.applyUpgrade(id);
+    this.choices = [];
+    this.phase = 'resolution';
+    return true;
+  }
+
+  private applyUpgrade(id: UpgradeId) {
+    this.levels[id]++;
+    if (id === 'permit') this.repairPermits++;
+    if (id === 'tank') {
+      this.player.tank += 25;
+      this.player.water += 25;
+    }
+    if (id === 'barrier') {
+      for (const item of this.deployables) {
+        if (!this.isWall(item.kind)) continue;
+        item.capacity += 40;
+        item.hp += 40;
+      }
+    }
+    this.signal('upgrade', this.player);
+  }
+
+  private grantUtility() {
+    if (this.notice?.grant) this.notice = null;
+    if (this.clankerGrants >= 4) return;
+    if (!this.clankerGrants) {
+      this.points += 5;
+      this.clankerGrants++;
+      this.lastClankerWave = this.wave;
+      this.say('Clanker', 'Field grant issued: +5 CP. I put the rest of the funding in the plan.', 4.5, {
+        grant: true,
+      });
+      return;
+    }
+    if (this.wave - this.lastClankerWave < 4 - this.levels.helper) return;
+
+    const sprinklers = this.deployables.some((item) => item.kind === 'sprinkler');
+    let utility: UpgradeId | undefined;
+    if (this.player.water < this.player.tank / 2 && this.levels.refill < 3) utility = 'refill';
+    else if (sprinklers && this.levels.sprinkler < 3) utility = 'sprinkler';
+    else utility = UTILITY_GRANTS.find((id) => this.levels[id] < 3);
+    if (!utility) return;
+
+    this.clankerGrants++;
+    this.lastClankerWave = this.wave;
+    this.applyUpgrade(utility);
+    this.say(
+      'Clanker',
+      `Free field upgrade: ${UPGRADES[utility].name}. ${UPGRADES[utility].description}`,
+      6,
+      { grant: true },
+    );
+  }
+
+  random() {
+    this.rng ^= this.rng << 13;
+    this.rng ^= this.rng >>> 17;
+    this.rng ^= this.rng << 5;
+    return (this.rng >>> 0) / 4294967296;
+  }
+
+  signal(kind: Signal, at: Point, strength?: number) {
+    this.events.push({ kind, at: { x: at.x, z: at.z }, strength });
+  }
+
+  say(speaker: string, text: string, seconds = 5, details?: Omit<Notice, 'speaker' | 'text'>) {
+    if (details?.subtitle && this.notice && !this.notice.subtitle) return;
+    if (speaker === 'Neon' || speaker === 'Hydrogen') {
+      const key = `${speaker}:${text}`;
+      if ((this.hintTimes.get(key) ?? 0) > this.runningClock) return;
+      this.hintTimes.set(key, this.runningClock + (speaker === 'Neon' ? 22 : 55));
+    }
+
+    this.notice = { speaker, text, ...details };
+    this.noticeTime = seconds;
+  }
+
+  readonly blocked = (index: number) => {
+    const item = this.occupied.get(index);
+    return (
+      index === NO_CELL || this.map.tiles[index].solid || (item !== undefined && this.isWall(item.kind))
+    );
+  };
+
+  slide(at: Point, dx: number, dz: number, radius: number, flying = false) {
+    if (this.clearAt(at.x + dx, at.z, radius, flying)) at.x += dx;
+    if (this.clearAt(at.x, at.z + dz, radius, flying)) at.z += dz;
+  }
+
+  obstacle(index: number) {
+    return this.occupied.get(index);
+  }
+
+  refreshRoutes() {
+    if (!this.layoutChanged) return;
+    this.layoutChanged = false;
+    this.buildFlow(this.navigation);
+  }
+
+  damageObjective(index: number, damage: number) {
+    const objective = this.map.objectives[index];
+    if (objective.hp <= 0) return;
+    objective.hp = Math.max(0, objective.hp - damage);
+    if (objective.hp > 0) return;
+    this.layoutChanged = true;
+    for (const tile of this.map.tiles) {
+      if (!frontage(objective, tile)) continue;
+      tile.claimed = true;
+      tile.dirt = Math.max(tile.dirt, 0.75);
+    }
+    this.say('Neon', `${objective.name} has been claimed. Defend the remaining properties.`, 6);
+    this.signal('claim', objective);
+  }
+
+  private removeBuild(item: Deployable) {
+    this.occupied.delete(cellAt(item.x, item.z));
+    this.deployables.splice(this.deployables.indexOf(item), 1);
+    this.layoutChanged = true;
+    this.placementKey = NO_CELL;
+  }
+
+  damageBuild(item: Deployable, damage: number) {
+    item.hp -= damage;
+    if (item.hp > 0) return;
+    this.removeBuild(item);
+    this.signal('claim', item);
+  }
+
+  wreck(at: Point, reward: number) {
+    this.disabled++;
+    this.points += reward;
+    this.efficiencyCredit += reward * 3;
+    this.signal('shutdown', at);
+  }
+
+  clean(index: number, amount: number) {
+    if (index === NO_CELL) return;
+    const tile = this.map.tiles[index];
+    const removed = Math.min(tile.dirt, amount);
+    tile.dirt -= removed;
+    if (tile.dirt < 0.001) tile.dirt = 0;
+    tile.wet = Math.max(tile.wet, 0.8);
+    this.cleanWork += removed;
+    if (this.cleanWork >= 2.5) {
+      this.points++;
+      this.cleanWork -= 2.5;
+    }
+    this.efficiencyCredit += removed * 1.4;
+  }
+
+  private isWall(kind: BuildKind) {
+    return kind === 'barrier' || kind === 'planter';
+  }
+
+  private newPlayer(): Player {
+    const { x, z } = this.map.start;
+    return {
+      x,
+      z,
+      hp: 100,
+      water: 100,
+      tank: 100,
+      pulseCooldown: 0,
+      hurt: 0,
+      aim: { x, z: z - 1 },
+      moving: false,
+      spraying: false,
+      streamEnd: { x, z },
+    };
+  }
+
+  private advance() {
+    if (this.phase === 'prep') {
+      this.phase = 'combat';
+      this.timer = this.durations[1];
+      this.build = null;
+      this.announcedWater = false;
+      this.refreshRoutes();
+      this.fight.begin(this.timer, BOSSES[this.wave]);
+      this.signal('wave', this.player);
+      this.say('Neon', ARRIVAL[this.wave] ?? GENERAL_THREAT);
+    } else if (this.phase === 'combat') {
+      this.resolve();
+    } else if (this.phase === 'resolution') {
+      this.nextWave();
+    }
+  }
+
+  private resolve() {
+    this.completed++;
+    this.fight.clear();
+    this.player.spraying = false;
+    for (let i = this.deployables.length - 1; i >= 0; i--) {
+      const item = this.deployables[i];
+      if (item.kind === 'barrier') this.removeBuild(item);
+    }
+
+    const districtHealth = this.map.objectives.reduce((sum, o) => sum + o.hp / o.capacity, 0);
+    const cleaned =
+      this.map.tiles.reduce((sum, t) => sum + (1 - t.dirt) * (t.claimed ? 0.25 : 1), 0) /
+      this.map.tiles.length;
+    this.defenseScore += Math.round(42 * districtHealth);
+    const income = 6 + Math.floor(4 * districtHealth + cleaned * 5);
+    this.points += income + ECONOMY_BONUS * this.levels.economy;
+    this.desirability = Math.min(1.5, this.desirability + cleaned * districtHealth * 0.06);
+    this.pressure = this.completed * 0.58 + this.desirability;
+    if (this.wave === LAPS) {
+      this.finish(true);
+      return;
+    }
+
+    this.timer = this.durations[2];
+    this.phase = 'upgrade';
+    const pool = UPGRADE_LIST.filter((id) => this.levels[id] < 3);
+    this.choices = Array.from(
+      { length: 3 },
+      () => pool.splice(Math.floor(this.random() * pool.length), 1)[0],
+    );
+    const next = POLICY[this.wave + 1];
+    if (next) this.say('Hydrogen', `Next shift: ${next}`, 8);
+    else if (this.completed === 1) {
+      this.say(
+        'Hydrogen',
+        'Clean streets earn more CP and draw investors. Help neighbors for extra CP.',
+        8,
+      );
+    }
+    this.signal('upgrade', this.player);
+  }
+
+  private nextWave() {
+    this.wave++;
+    this.phase = 'prep';
+    this.timer = this.durations[0];
+    const next = districtFor(this.wave);
+    if (this.map.district !== next) {
+      this.map = makeMap(next);
+      const { x, z } = this.map.start;
+      Object.assign(this.player, { x, z, aim: { x, z: z - 1 }, streamEnd: { x, z } });
+      this.deployables = [];
+      this.occupied.clear();
+      this.pickup = null;
+      this.layoutChanged = true;
+      this.loadCivicSites();
+    }
+    if (this.wave >= 5) this.map.taps[1].active = false;
+    if (this.wave === 7) claimConstructionYard(this.map);
+    if (this.wave === FRAGRANCE_WAVES[this.map.district]) this.pickup = this.fragranceSite;
+    if (this.wave >= 4) this.player.hp = Math.min(100, this.player.hp + 10);
+    this.placementKey = NO_CELL;
+    const policy = POLICY[this.wave];
+    if (policy) this.say('Hydrogen', policy, 8);
+    else {
+      const banter = HYDROGEN_BANTER[this.wave % HYDROGEN_BANTER.length];
+      this.say('Hydrogen', banter, 5, { subtitle: true });
+    }
+  }
+
+  private finish(evicted: boolean) {
+    this.evicted = evicted;
+    this.player.spraying = false;
+    this.player.moving = false;
+    this.build = null;
+    this.notice = null;
+    this.phase = evicted ? 'eviction' : 'defeat';
+    this.timer = evicted ? REZONING : EVACUATION;
+    this.signal(evicted ? 'stamp' : 'defeat', this.player);
+  }
+
+  private clearAt(x: number, z: number, r: number, flying: boolean) {
+    const nw = cellAt(x - r, z - r);
+    const se = cellAt(x + r, z + r);
+    if (nw === NO_CELL || se === NO_CELL) return false;
+    if (flying) return true;
+    return (
+      !this.blocked(nw) &&
+      !this.blocked(se) &&
+      !this.blocked(cellAt(x + r, z - r)) &&
+      !this.blocked(cellAt(x - r, z + r))
+    );
+  }
+
+  private canPlace(kind: BuildKind, index: number) {
+    if (index === NO_CELL || this.points < BUILD[kind].cost || this.occupied.has(index)) return false;
+    const tile = this.map.tiles[index];
+    const playerOffset = Math.max(Math.abs(tile.x - this.player.x), Math.abs(tile.z - this.player.z));
+    if (
+      tile.solid ||
+      tile.claimed ||
+      tile.ground === 'construction' ||
+      playerOffset <= 0.5 + PLAYER_RADIUS
+    )
+      return false;
+    const { gates, objectives, taps, helper, start } = this.map;
+    const fragrance = this.pendingFragrance;
+    if (gates.some((g) => distance(tile, g) < 1.5) || objectives.some((o) => distance(tile, o) < 1.65))
+      return false;
+    if (
+      taps.some((t) => distance(tile, t) < 1.15) ||
+      distance(tile, helper) < 1.15 ||
+      distance(tile, start) < 1.15
+    )
+      return false;
+    if (this.residents.some((resident) => distance(tile, resident) < 1.15)) return false;
+    if (fragrance && distance(tile, fragrance) < 1.15) return false;
+    if (!this.isWall(kind)) return true;
+
+    const playerCell = cellAt(this.player.x, this.player.z);
+    const key = index * this.map.tiles.length + playerCell;
+    if (key === this.placementKey) return this.placementValid;
+    this.placementKey = key;
+    const routes = this.housingCheck;
+    this.buildFlow(routes, index);
+    if (gates.some((g) => routes.distance[cellAt(g.x, g.z)] < 0)) return (this.placementValid = false);
+    routes.clear();
+    routes.seed(playerCell);
+    routes.fill(this.blocked, index);
+    const reachable = (at: Point) => routes.distance[cellAt(at.x, at.z)] >= 0;
+    this.placementValid =
+      reachable(taps[0]) &&
+      reachable(helper) &&
+      (!fragrance || reachable(fragrance)) &&
+      this.residents.every((resident) => resident.helped || reachable(resident)) &&
+      objectives.every(
+        (o) => o.hp <= 0 || this.map.tiles.some((t, i) => routes.distance[i] >= 0 && frontage(o, t)),
+      );
+    return this.placementValid;
+  }
+
+  private buildFlow(flow: Flow, candidate = NO_CELL) {
+    flow.clear();
+    for (let k = 0; k < this.map.objectives.length; k++) {
+      const objective = this.map.objectives[k];
+      if (objective.hp <= 0) continue;
+      for (let i = 0; i < this.map.tiles.length; i++) {
+        if (i !== candidate && !this.blocked(i) && frontage(objective, this.map.tiles[i]))
+          flow.seed(i, k);
+      }
+    }
+    flow.fill(this.blocked, candidate);
+  }
+
+  private get pendingFragrance() {
+    if (this.wave < FRAGRANCE_WAVES[this.map.district]) return this.fragranceSite;
+    return this.pickup;
+  }
+
+  private loadCivicSites() {
+    const sites = this.housingCheck;
+    const { start, taps, helper, district } = this.map;
+    sites.clear();
+    sites.seed(cellAt(start.x, start.z));
+    sites.fill(this.blocked);
+
+    const anchors: Point[] = [...taps, helper, start];
+    this.residents = NEIGHBORS[district].map((request) => {
+      const { x, z } = this.nearestCivicSite(request.near, anchors, 2);
+      const resident: Resident = { ...request, x, z, stage: 'waiting', helped: false };
+      anchors.push(resident);
+      return resident;
+    });
+    this.fragranceSite = this.nearestCivicSite(FRAGRANCE_SITE, anchors, 1.2);
+  }
+
+  private nearestCivicSite(preferred: Point, anchors: readonly Point[], gap: number) {
+    let nearest: Point | undefined;
+    let best = Infinity;
+    for (let i = 0; i < this.map.tiles.length; i++) {
+      if (this.housingCheck.distance[i] < 0) continue;
+      const tile = this.map.tiles[i];
+      const offset = distance(preferred, tile);
+      if (offset >= best || anchors.some((anchor) => distance(tile, anchor) < gap)) continue;
+      nearest = tile;
+      best = offset;
+    }
+    if (!nearest) throw new Error(`No reachable civic site in ${this.map.district}`);
+    return nearest;
+  }
+
+  private findInteraction() {
+    if (this.phase !== 'prep' && this.phase !== 'combat') return null;
+    const service = this.pendingVisit();
+    if (service) {
+      return {
+        kind: 'neighbor',
+        label: `${SERVICES[service.service].action} for ${service.name}`,
+        resident: service,
+        service: true,
+      } as const;
+    }
+    if (this.pickup && distance(this.player, this.pickup) < 1.65) {
+      return { kind: 'pickup', label: 'Collect Claude Code Fragrance' } as const;
+    }
+    const tap = this.closestTap();
+    if (tap && this.player.water < this.player.tank) {
+      return { kind: 'refill', label: 'Hold E to refill' } as const;
+    }
+    if (distance(this.player, this.map.helper) < 1.8) {
+      return { kind: 'helper', label: 'Ask a Clanker' } as const;
+    }
+    const resident = this.residents.find((n) => !n.helped && distance(this.player, n) < 1.65);
+    if (resident) {
+      return {
+        kind: 'neighbor',
+        label: this.neighborLabel(resident),
+        resident,
+        service: false,
+      } as const;
+    }
+    const target = this.phase === 'prep' ? this.nearRepair() : null;
+    if (!target) return tap ? ({ kind: 'refill', label: 'Tank full' } as const) : null;
+    const name = 'name' in target ? target.name : BUILD[target.kind].name;
+    return { kind: 'repair', label: `Repair ${name} · ${this.repairCost} CP`, target } as const;
+  }
+
+  private pendingVisit() {
+    return this.residents.find((resident) => {
+      if (resident.stage !== 'pending') return false;
+      if (resident.service === 'filing') return distance(this.player, this.map.helper) < 1.8;
+      const tap = this.map.taps[0];
+      return tap.active && distance(this.player, tap) < 1.85;
+    });
+  }
+
+  private neighborLabel(resident: Resident) {
+    if (resident.stage === 'recorded') return `Report back to ${resident.name}`;
+    if (resident.stage === 'pending') {
+      return `${resident.name} · Visit the ${SERVICES[resident.service].target}`;
+    }
+    return `Talk to ${resident.name}`;
+  }
+
+  private handleRequest(resident: Resident, service: boolean) {
+    const task = SERVICES[resident.service];
+    if (service) {
+      resident.stage = 'recorded';
+      this.say('Dispatch', `${task.evidence}. Return to ${resident.name} and press E.`, 8);
+      return;
+    }
+    if (resident.stage !== 'recorded') {
+      resident.stage = 'pending';
+      this.say(resident.name, `${resident.request} Press E at the ${task.target}.`, 8);
+      return;
+    }
+
+    resident.helped = true;
+    this.helped++;
+    const reward = NEIGHBOR_REWARD + ECONOMY_BONUS * this.levels.economy;
+    this.points += reward;
+    this.placementKey = NO_CELL;
+    this.say(resident.name, `${resident.thanks} +${reward} CP`, 8);
+  }
+
+  private closestTap() {
+    return (
+      this.map.taps.find((t) => t.active && distance(t, this.player) < 1.85) ??
+      this.deployables.find((t) => t.kind === 'tap' && distance(t, this.player) < 1.85)
+    );
+  }
+
+  private nearRepair() {
+    return (
+      this.map.objectives.find((o) => o.hp > 0 && o.hp < o.capacity && distance(o, this.player) < 3) ??
+      this.deployables.find((d) => d.hp < d.capacity && distance(d, this.player) < 1.6)
+    );
+  }
+
+  private get repairCost() {
+    return this.repairPermits > 0 ? PERMIT_REPAIR : REPAIR;
+  }
+
+  private repair(target: Objective | Deployable) {
+    const cost = this.repairCost;
+    if (this.points < cost) {
+      this.say('Dispatch', `A repair costs ${cost} civic points.`, 3);
+      return;
+    }
+    this.points -= cost;
+    if (this.repairPermits > 0) this.repairPermits--;
+    target.hp = Math.min(target.capacity, target.hp + 65);
+    this.signal('build', target);
+    this.say('Dispatch', 'Repair approved and billed.');
+  }
+
+  private movePlayer(dt: number, input: Input) {
+    const p = this.player;
+    const tile = this.map.tiles[cellAt(p.x, p.z)];
+    const speed = 5.4 * (tile.claimed ? 0.69 : 1 - tile.dirt * 0.22);
+    const norm = Math.max(1, Math.hypot(input.x, input.z));
+    const { x, z } = p;
+    this.slide(p, (input.x * dt * speed) / norm, (input.z * dt * speed) / norm, PLAYER_RADIUS);
+    p.moving = Math.abs(p.x - x) + Math.abs(p.z - z) > 0.001;
+    p.aim.x = input.aim.x;
+    p.aim.z = input.aim.z;
+    p.pulseCooldown = Math.max(0, p.pulseCooldown - dt);
+    p.hurt = Math.max(0, p.hurt - dt);
+    if (input.refill && this.closestTap() && p.water < p.tank) {
+      p.water = Math.min(p.tank, p.water + dt * 48 * (1 + 0.4 * this.levels.refill));
+      if (this.runningClock % 0.25 < dt) this.signal('refill', p);
+    }
+    if (this.phase === 'combat' && p.water < 15 && !this.announcedWater) {
+      this.announcedWater = true;
+      this.say(
+        'Neon',
+        'Low water. Hold E by a blue tap. The hose still trickles at empty. Usage limits apply.',
+      );
+    }
+    if (p.water > 45) this.announcedWater = false;
+  }
+
+  private clock(dt: number) {
+    this.runningClock += dt;
+    this.noticeTime -= dt;
+    if (this.noticeTime <= 0) this.notice = null;
+    this.worldClock += dt;
+    if (this.worldClock < 0.2) return;
+    const elapsed = this.worldClock;
+    this.worldClock = 0;
+    let clean = 0;
+    for (const tile of this.map.tiles) {
+      tile.wet = Math.max(0, tile.wet - elapsed * 0.65);
+      if (!tile.solid && !tile.claimed) clean += 1 - tile.dirt;
+    }
+    if (this.phase === 'combat') this.cleanSeconds += (elapsed * clean) / 70;
+  }
+}

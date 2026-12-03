@@ -1,0 +1,124 @@
+import { dispatchLoop } from './music';
+import type { GameEvent } from './model';
+
+const NOTES = {
+  burst: [170, 55, 0.28, 0.31, 'triangle'],
+  pulse: [410, 89, 0.43, 0.29, 'sine'],
+  shutdown: [260, 37, 0.29, 0.25, 'square'],
+  sludge: [116, 37, 0.29, 0.17, 'triangle'],
+  hit: [93, 46, 0.18, 0.22, 'triangle'],
+  refill: [630, 880, 0.11, 0.055, 'sine'],
+  build: [198, 380, 0.16, 0.18, 'triangle'],
+  claim: [144, 48, 0.31, 0.24, 'sawtooth'],
+  wave: [385, 550, 0.32, 0.18, 'triangle'],
+  upgrade: [490, 790, 0.3, 0.16, 'sine'],
+  stamp: [64, 32, 0.63, 0.38, 'triangle'],
+  defeat: [240, 46, 0.55, 0.23, 'triangle'],
+} as const;
+
+export class Sound {
+  private context?: AudioContext;
+  private output?: GainNode;
+  private hose?: GainNode;
+  private hiss?: BiquadFilterNode;
+  private music?: GainNode;
+  private playingMusic = false;
+  private lastVolume = 0;
+  private lastPressure = 0;
+  private readonly heard = new Set<GameEvent['kind']>();
+
+  unlock() {
+    if (!this.context) this.setup();
+    if (this.context?.state === 'suspended') void this.context.resume().catch(() => undefined);
+  }
+
+  render(events: readonly GameEvent[], spraying: boolean, water: number, volume: number, play: boolean) {
+    const ac = this.context;
+    if (!ac || !this.hose || !this.output || !this.hiss) return;
+    const now = ac.currentTime;
+    if (volume !== this.lastVolume) {
+      this.lastVolume = volume;
+      this.output.gain.setTargetAtTime(volume * 0.48, now, 0.025);
+    }
+    this.playMusic(play && !document.hidden);
+    const pressure = spraying ? (water > 0.18 ? 1 : 0.4) : 0;
+    if (pressure !== this.lastPressure) {
+      this.lastPressure = pressure;
+      this.hose.gain.setTargetAtTime(pressure * 0.29, now, 0.04);
+      this.hiss.frequency.setTargetAtTime(pressure === 1 ? 1700 : 680, now, 0.08);
+    }
+    if (volume === 0 || !events.length) return;
+    const heard = this.heard;
+    heard.clear();
+    for (const { kind } of events) {
+      if (kind === 'splash' || kind === 'spray' || heard.has(kind)) continue;
+      heard.add(kind);
+      this.note(ac, this.output, NOTES[kind]);
+    }
+  }
+
+  private playMusic(active: boolean) {
+    if (active === this.playingMusic || !this.music || !this.context) return;
+    this.playingMusic = active;
+    this.music.gain.setTargetAtTime(Number(active), this.context.currentTime, 0.06);
+  }
+
+  private setup() {
+    if (typeof AudioContext === 'undefined') return;
+    const ac = new AudioContext();
+    const output = ac.createGain();
+    output.gain.value = 0;
+    output.connect(ac.destination);
+    const hiss = ac.createBiquadFilter();
+    hiss.type = 'bandpass';
+    hiss.Q.value = 0.83;
+    const hose = ac.createGain();
+    hose.gain.value = 0;
+    hiss.connect(hose).connect(output);
+
+    const noise = ac.createBufferSource();
+    const buffer = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    const samples = buffer.getChannelData(0);
+    for (let i = 0; i < samples.length; i++) samples[i] = Math.random() * 2 - 1;
+    noise.buffer = buffer;
+    noise.loop = true;
+    noise.connect(hiss);
+    noise.start();
+
+    const music = ac.createGain();
+    music.gain.value = 0;
+    const track = ac.createBufferSource();
+    track.buffer = dispatchLoop(ac);
+    track.loop = true;
+    track.connect(music).connect(output);
+    track.start();
+    this.music = music;
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.playMusic(false);
+    });
+
+    this.context = ac;
+    this.output = output;
+    this.hiss = hiss;
+    this.hose = hose;
+  }
+
+  private note(
+    ac: AudioContext,
+    output: GainNode,
+    [from, to, seconds, loudness, type]: (typeof NOTES)[keyof typeof NOTES],
+  ) {
+    const now = ac.currentTime;
+    const oscillator = ac.createOscillator();
+    oscillator.type = type;
+    oscillator.frequency.setValueAtTime(from, now);
+    oscillator.frequency.exponentialRampToValueAtTime(to, now + seconds);
+    const gain = ac.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(loudness, now + 0.013);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + seconds);
+    oscillator.connect(gain).connect(output);
+    oscillator.start(now);
+    oscillator.stop(now + seconds + 0.02);
+  }
+}

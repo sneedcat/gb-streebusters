@@ -1,0 +1,165 @@
+export type Point = { x: number; z: number };
+export type District = 'croatia' | 'europe' | 'canada';
+export type Phase = 'prep' | 'combat' | 'resolution' | 'upgrade' | 'eviction' | 'defeat' | 'summary';
+export type Ground = 'road' | 'paving' | 'garden' | 'rail' | 'construction';
+export type EnemyKind =
+  | 'clerk'
+  | 'sludge'
+  | 'dozer'
+  | 'inspector'
+  | 'drone'
+  | 'replicator'
+  | 'developer'
+  | 'permit'
+  | 'fund'
+  | 'market';
+export type BuildKind = 'planter' | 'barrier' | 'sprinkler' | 'tap';
+export type UpgradeId =
+  | 'width'
+  | 'reach'
+  | 'force'
+  | 'tank'
+  | 'refill'
+  | 'recycle'
+  | 'sprinkler'
+  | 'barrier'
+  | 'permit'
+  | 'economy'
+  | 'helper';
+
+export interface Tile extends Point {
+  ground: Ground;
+  dirt: number;
+  wet: number;
+  claimed: boolean;
+  solid: boolean;
+}
+
+export interface Building extends Point {
+  w: number;
+  d: number;
+  style: number;
+}
+
+export interface Objective extends Building {
+  name: string;
+  hp: number;
+  capacity: number;
+  construction?: boolean;
+}
+
+export interface Tap extends Point {
+  active: boolean;
+}
+
+export interface DistrictMap {
+  district: District;
+  tiles: Tile[];
+  buildings: Building[];
+  objectives: Objective[];
+  taps: Tap[];
+  gates: Point[];
+  helper: Point;
+  start: Point;
+}
+
+export interface Player extends Point {
+  hp: number;
+  water: number;
+  tank: number;
+  pulseCooldown: number;
+  hurt: number;
+  aim: Point;
+  moving: boolean;
+  spraying: boolean;
+  streamEnd: Point;
+}
+
+export interface Enemy extends Point {
+  id: number;
+  kind: EnemyKind;
+  hp: number;
+  capacity: number;
+  facing: number;
+  wet: number;
+  windup: number;
+  impact?: Point;
+  open?: boolean;
+}
+
+export interface Deployable extends Point {
+  kind: BuildKind;
+  hp: number;
+  capacity: number;
+}
+
+export type Signal =
+  | 'spray'
+  | 'burst'
+  | 'pulse'
+  | 'splash'
+  | 'sludge'
+  | 'shutdown'
+  | 'hit'
+  | 'refill'
+  | 'build'
+  | 'claim'
+  | 'wave'
+  | 'upgrade'
+  | 'stamp'
+  | 'defeat';
+export type GameEvent = { kind: Signal; at: Point; strength?: number };
+export type Notice = { speaker: string; text: string; subtitle?: boolean; grant?: true };
+export type ContextAction = {
+  kind: 'refill' | 'repair' | 'helper' | 'pickup' | 'neighbor';
+  label: string;
+};
+
+export interface Score {
+  total: number;
+  waves: number;
+  clean: number;
+  defense: number;
+  helped: number;
+  efficiency: number;
+}
+
+export interface GameView {
+  map: DistrictMap;
+  player: Player;
+  phase: Phase;
+  timer: number;
+  wave: number;
+  short: boolean;
+  pressure: number;
+  points: number;
+  enemies: readonly Enemy[];
+  deployables: readonly Deployable[];
+  residents: readonly (Point & { name: string; helped: boolean })[];
+  forecast: string;
+  events: readonly GameEvent[];
+  notice: Notice | null;
+  interaction: ContextAction | null;
+  build: BuildKind | null;
+  placement: { at: Point; valid: boolean } | null;
+  choices: readonly UpgradeId[];
+  levels: Readonly<Record<UpgradeId, number>>;
+  pickup: Point | null;
+  stamp: number;
+  evicted: boolean;
+  score: Score;
+  disabled: number;
+  helped: number;
+  liters: number;
+  completed: number;
+}
+
+export type Input = {
+  x: number;
+  z: number;
+  aim: Point;
+  spray: boolean;
+  refill: boolean;
+  burst: boolean;
+  pulse: boolean;
+};
